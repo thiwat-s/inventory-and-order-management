@@ -25,6 +25,8 @@ export type Product = {
   category: string;
   price: string;
   stock: number;
+  description?: string;
+  is_active?: boolean;
 };
 export type Order = {
   id: number;

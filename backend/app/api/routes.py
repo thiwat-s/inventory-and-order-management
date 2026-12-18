@@ -1,6 +1,10 @@
 from decimal import Decimal
+import hashlib
+import json
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Header, Response
 from sqlalchemy import select, func, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 from app.api.deps import current_user, admin_user
 from app.core.security import hash_password, verify_password, create_access_token
@@ -23,6 +27,7 @@ from app.schemas.api import (
     OrderIn,
     StockIn,
     PaymentIn,
+    PaymentReconcileIn,
 )
 from app.services.orders import create_order
 
@@ -31,23 +36,20 @@ router = APIRouter()
 
 @router.post("/auth/register", status_code=201)
 def register(body: RegisterIn, db: Session = Depends(get_db)):
-    # Prevent two simultaneous first signups from both becoming administrators.
-    if db.bind.dialect.name == "postgresql":
-        db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext('stockflow-user-bootstrap'))")
-        )
     if db.scalar(select(User).where(User.email == body.email.lower())):
         raise HTTPException(409, "Email already registered")
-    # First registered account bootstraps the workspace as admin; later signups are staff.
-    role = "ADMIN" if (db.scalar(select(func.count(User.id))) or 0) == 0 else "STAFF"
     user = User(
         email=body.email.lower(),
         full_name=body.full_name,
         password_hash=hash_password(body.password),
-        role=role,
+        role="STAFF",
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Email already registered")
     db.refresh(user)
     return {"id": user.id, "email": user.email, "role": user.role}
 
@@ -74,13 +76,18 @@ def me(user: User = Depends(current_user)):
 def products(
     q: str = "",
     category: str | None = None,
+    include_inactive: bool = False,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     response: Response = None,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
-    stmt = select(Product).where(Product.is_active.is_(True))
+    if include_inactive and user.role != "ADMIN":
+        raise HTTPException(403, "Admin access is required to view inactive products")
+    stmt = select(Product)
+    if not include_inactive:
+        stmt = stmt.where(Product.is_active.is_(True))
     if q:
         stmt = stmt.where(Product.name.ilike(f"%{q}%") | Product.sku.ilike(f"%{q}%"))
     if category:
@@ -98,6 +105,7 @@ def products(
             "category": p.category,
             "price": p.price,
             "stock": p.inventory.quantity if p.inventory else 0,
+            "is_active": p.is_active,
         }
         for p in rows
     ]
@@ -161,6 +169,8 @@ def update_product(
         body.category,
         body.price,
     )
+    if body.is_active is not None:
+        p.is_active = body.is_active
     db.commit()
     return {"id": p.id, "sku": p.sku, "name": p.name, "price": p.price}
 
@@ -359,6 +369,11 @@ def cancel_order(
         raise HTTPException(404, "Order not found")
     if o.status not in ("PENDING", "CONFIRMED"):
         raise HTTPException(409, "Order cannot be cancelled in its current status")
+    unresolved = db.scalar(select(Payment.id).where(
+        Payment.order_id == o.id, Payment.status == "PENDING"
+    ).limit(1))
+    if unresolved:
+        raise HTTPException(409, "Reconcile the pending payment before cancelling")
     for item in sorted(o.items, key=lambda row: row.product_id):
         inv = db.scalar(
             select(Inventory)
@@ -401,21 +416,32 @@ def pay(
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
-    if not key:
-        raise HTTPException(400, "Idempotency-Key header is required")
-    digest = f"{body.order_id}:{body.success}"
+    if not key or len(key) > 128:
+        raise HTTPException(400, "Idempotency-Key must contain 1 to 128 characters")
+    if body.timeout and body.success is not True:
+        raise HTTPException(422, "A timed out request cannot also declare failure")
+    digest = hashlib.sha256(json.dumps(body.model_dump(), sort_keys=True).encode()).hexdigest()
+    scope = f"user:{user.id}"
     if db.bind.dialect.name == "postgresql":
         from sqlalchemy import text
 
         db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"payment:{key}"}
+            text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"payment:{scope}:{key}"}
         )
-    existing = db.scalar(select(Payment).where(Payment.idempotency_key == key))
+    existing = db.scalar(select(Payment).where(
+        Payment.idempotency_key == key, Payment.idempotency_scope == scope
+    ))
+    if not existing:
+        # Preserve retries for attempts created before migration 0003.
+        existing = db.scalar(select(Payment).where(
+            Payment.idempotency_key == key, Payment.idempotency_scope == "legacy"
+        ))
     if existing:
-        if (
-            existing.order_id != body.order_id
-            or (existing.status == "SUCCEEDED") != body.success
-        ):
+        legacy_matches = existing.request_hash is None and (
+            existing.order_id == body.order_id
+            and existing.status == ("PENDING" if body.timeout else ("SUCCEEDED" if body.success else "FAILED"))
+        )
+        if existing.request_hash != digest and not legacy_matches:
             raise HTTPException(
                 409, "Idempotency-Key was already used with a different request"
             )
@@ -430,14 +456,21 @@ def pay(
         raise HTTPException(404, "Order not found")
     if o.status not in ("PENDING", "CONFIRMED"):
         raise HTTPException(409, "Order is not payable")
+    pending = db.scalar(select(Payment.id).where(
+        Payment.order_id == o.id, Payment.status == "PENDING"
+    ).limit(1))
+    if pending:
+        raise HTTPException(409, "Reconcile the pending payment before another attempt")
     payment = Payment(
         order_id=o.id,
         amount=o.total,
-        status="SUCCEEDED" if body.success else "FAILED",
+        status="PENDING" if body.timeout else ("SUCCEEDED" if body.success else "FAILED"),
         idempotency_key=key,
+        idempotency_scope=scope,
+        request_hash=digest,
     )
     db.add(payment)
-    if body.success:
+    if body.success and not body.timeout:
         o.status = "PAID"
     db.commit()
     db.refresh(payment)
@@ -447,6 +480,34 @@ def pay(
         "status": payment.status,
         "replayed": False,
     }
+
+
+@router.post("/payments/{payment_id}/reconcile")
+def reconcile_payment(
+    payment_id: int,
+    body: PaymentReconcileIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    # Always lock Order before Payment, matching the payment/cancellation lock order.
+    payment_ref = db.get(Payment, payment_id)
+    if not payment_ref:
+        raise HTTPException(404, "Payment not found")
+    order = db.scalar(select(Order).where(Order.id == payment_ref.order_id).with_for_update())
+    payment = db.scalar(select(Payment).where(Payment.id == payment_id).with_for_update())
+    if payment.status != "PENDING":
+        if payment.status == ("SUCCEEDED" if body.success else "FAILED"):
+            return {"id": payment.id, "order_id": payment.order_id, "status": payment.status, "replayed": True}
+        raise HTTPException(409, "Payment is already reconciled with a different result")
+    if order.status not in ("PENDING", "CONFIRMED"):
+        raise HTTPException(409, "Order is not in a reconcilable state")
+    payment.gateway_result = "SUCCEEDED" if body.success else "FAILED"
+    payment.status = payment.gateway_result
+    payment.reconciled_at = datetime.now(timezone.utc)
+    if body.success:
+        order.status = "PAID"
+    db.commit()
+    return {"id": payment.id, "order_id": payment.order_id, "status": payment.status, "replayed": False}
 
 
 @router.get("/payments")
@@ -460,6 +521,8 @@ def payments(db: Session = Depends(get_db), user: User = Depends(current_user)):
             "order_id": p.order_id,
             "amount": p.amount,
             "status": p.status,
+            "gateway_result": p.gateway_result,
+            "reconciled_at": p.reconciled_at,
             "created_at": p.created_at,
         }
         for p in rows

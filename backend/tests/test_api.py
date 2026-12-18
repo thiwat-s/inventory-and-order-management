@@ -89,7 +89,7 @@ def test_cancel_restores_stock_and_payment_idempotency(client, token, headers):
 
 
 def test_role_restriction(client, token):
-    client.post(
+    registration = client.post(
         "/api/auth/register",
         json={
             "email": "staff2@example.com",
@@ -97,6 +97,8 @@ def test_role_restriction(client, token):
             "password": "password123",
         },
     )
+    assert registration.status_code == 201
+    assert registration.json()["role"] == "STAFF"
     staff = client.post(
         "/api/auth/login",
         json={"email": "staff2@example.com", "password": "password123"},
@@ -109,6 +111,63 @@ def test_role_restriction(client, token):
         ).status_code
         == 403
     )
+    assert client.get("/api/products", headers={"Authorization": f"Bearer {staff}"}, params={"include_inactive": True}).status_code == 403
+
+
+def test_product_status_can_be_changed_and_inactive_products_filtered(client, token, headers):
+    created = product(client, token)
+    pid = created.json()["id"]
+    assert client.delete(f"/api/products/{pid}", headers=headers).status_code == 204
+    assert client.get("/api/products", headers=headers).json() == []
+    inactive = client.get("/api/products", headers=headers, params={"include_inactive": True})
+    assert inactive.status_code == 200 and inactive.json()[0]["is_active"] is False
+    restored = client.patch(f"/api/products/{pid}", headers=headers, json={
+        "sku": "SKU-1", "name": "Widget", "category": "Tools", "price": "12.50", "is_active": True
+    })
+    assert restored.status_code == 200
+    assert client.get("/api/products", headers=headers).json()[0]["is_active"] is True
+
+
+def test_invalid_product_does_not_create_order(client, token, headers):
+    response = client.post("/api/orders", headers={**headers, "Idempotency-Key": "missing-product"}, json={
+        "customer_name": "Buyer", "items": [{"product_id": 999999, "quantity": 1}]
+    })
+    assert response.status_code == 404
+    assert client.get("/api/orders", headers=headers).json() == []
+
+
+def test_payment_timeout_is_reconciled_without_duplicate_attempt(client, token, headers):
+    p = product(client, token, stock=2)
+    order = client.post("/api/orders", headers={**headers, "Idempotency-Key": "timeout-order"}, json={
+        "customer_name": "Buyer", "items": [{"product_id": p.json()["id"], "quantity": 1}]
+    }).json()
+    pay_headers = {**headers, "Idempotency-Key": "timeout-payment"}
+    response = client.post("/api/payments", headers=pay_headers, json={"order_id": order["id"], "timeout": True})
+    assert response.status_code == 201 and response.json()["status"] == "PENDING"
+    assert client.post("/api/payments", headers=pay_headers, json={"order_id": order["id"], "timeout": True}).json()["replayed"] is True
+    assert client.post(f"/api/orders/{order['id']}/cancel", headers=headers).status_code == 409
+    assert client.post(f"/api/payments/{response.json()['id']}/reconcile", headers=headers, json={"success": True}).json()["status"] == "SUCCEEDED"
+    assert client.post(f"/api/payments/{response.json()['id']}/reconcile", headers=headers, json={"success": True}).json()["replayed"] is True
+    assert client.get(f"/api/orders/{order['id']}", headers=headers).json()["status"] == "PAID"
+
+
+def test_concurrent_duplicate_payment_is_idempotent(client, token, headers):
+    import concurrent.futures
+
+    p = product(client, token, stock=2)
+    order = client.post("/api/orders", headers={**headers, "Idempotency-Key": "concurrent-pay-order"}, json={
+        "customer_name": "Buyer", "items": [{"product_id": p.json()["id"], "quantity": 1}]
+    }).json()
+    payment_headers = {**headers, "Idempotency-Key": "concurrent-pay-key"}
+
+    def pay(_):
+        return client.post("/api/payments", headers=payment_headers, json={"order_id": order["id"], "success": True})
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(pay, [0, 1]))
+    assert [response.status_code for response in responses] == [201, 201]
+    assert responses[0].json()["id"] == responses[1].json()["id"]
+    assert sorted(response.json()["replayed"] for response in responses) == [False, True]
 
 
 def test_order_failure_rolls_back_all_writes(client, token, headers):

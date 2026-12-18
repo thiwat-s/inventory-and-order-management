@@ -1,4 +1,6 @@
 .env
+backend/stockflow.db
+frontend/tsconfig.tsbuildinfo
 .venv/
 __pycache__/
 *.py[cod]

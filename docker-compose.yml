@@ -15,8 +15,10 @@ services:
   api:
     build: ./backend
     environment:
-      DATABASE_URL: postgresql+psycopg://stockflow:stockflow@db:5432/stockflow
-      JWT_SECRET: ${JWT_SECRET:-development-only-change-me}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+psycopg://stockflow:stockflow@db:5432/stockflow}
+      JWT_SECRET: ${JWT_SECRET:-development-only-change-me-change-before-deploy}
+      ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-60}
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-development}
     ports: ["8000:8000"]
     depends_on:
       db: {condition: service_healthy}

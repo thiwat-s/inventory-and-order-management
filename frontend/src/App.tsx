@@ -24,8 +24,8 @@ import {
 } from "lucide-react";
 
 function Login({ onLogin }: { onLogin: () => void }) {
-  const [email, setEmail] = useState("admin@example.com"),
-    [password, setPassword] = useState("password123"),
+  const [email, setEmail] = useState(""),
+    [password, setPassword] = useState(""),
     [fullName, setFullName] = useState(""),
     [registering, setRegistering] = useState(false),
     [error, setError] = useState("");
@@ -46,7 +46,7 @@ function Login({ onLogin }: { onLogin: () => void }) {
       <form className="login-card" onSubmit={submit}>
         <div className="brand-mark">S</div>
         <h1>{registering ? "Create your workspace" : "Welcome to StockFlow"}</h1>
-        <p>{registering ? "Your first account becomes the workspace admin." : "Sign in to manage your operations."}</p>
+        <p>{registering ? "Create a staff account for this workspace." : "Sign in to manage your operations."}</p>
         {registering && <label>Full name<input value={fullName} onChange={e=>setFullName(e.target.value)} required maxLength={160}/></label>}
         <label>
           Email
@@ -378,18 +378,38 @@ function OrderTable({ rows, loading }: { rows: Order[]; loading: boolean }) {
 function Products() {
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<Product | null>(null);
+  const [includeInactive, setIncludeInactive] = useState(false);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
-  const { data: productPage, isLoading } = useQuery({
-    queryKey: ["products", search, page],
+  const { data: productPage, isLoading, error: productError } = useQuery({
+    queryKey: ["products", search, page, includeInactive],
     queryFn: async () => {
-      const response = await api.get("/products", { params: { q: search, page, limit: 10 } });
+      const response = await api.get("/products", { params: { q: search, page, limit: 10, include_inactive: includeInactive } });
       return { rows: response.data as Product[], total: Number(response.headers["x-total-count"] || 0) };
     },
   });
   const createProduct = useMutation({
     mutationFn: async (form: FormData) => api.post("/products", Object.fromEntries(form.entries())),
     onSuccess: async () => { setPage(1); await queryClient.invalidateQueries({ queryKey: ["products"] }); await queryClient.invalidateQueries({ queryKey: ["dashboard"] }); setShowForm(false); },
+  });
+  const saveProduct = useMutation({
+    mutationFn: async (form: FormData) => {
+      if (!editing) return;
+      return api.patch(`/products/${editing.id}`, {
+        name: form.get("name"), sku: form.get("sku"), category: form.get("category"),
+        description: form.get("description"), price: form.get("price"), initial_stock: 0,
+        is_active: form.get("is_active") === "on",
+      });
+    },
+    onSuccess: async () => { setEditing(null); await queryClient.invalidateQueries({ queryKey: ["products"] }); await queryClient.invalidateQueries({ queryKey: ["dashboard"] }); },
+  });
+  const setProductActive = useMutation({
+    mutationFn: async ({ product, active }: { product: Product; active: boolean }) => api.patch(`/products/${product.id}`, {
+      name: product.name, sku: product.sku, category: product.category, description: product.description || "",
+      price: product.price, initial_stock: 0, is_active: active,
+    }),
+    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ["products"] }); await queryClient.invalidateQueries({ queryKey: ["dashboard"] }); },
   });
   const data = productPage?.rows ?? [];
   return (
@@ -409,6 +429,7 @@ function Products() {
       {showForm && <form className="panel inline-form" onSubmit={e => { e.preventDefault(); createProduct.mutate(new FormData(e.currentTarget)); }}>
         <label>Product name<input name="name" required maxLength={200}/></label><label>SKU<input name="sku" required maxLength={64}/></label><label>Category<input name="category" defaultValue="General"/></label><label>Price (THB)<input name="price" type="number" min="0" step="0.01" required/></label><label>Starting stock<input name="initial_stock" type="number" min="0" step="1" defaultValue="0" required/></label><button className="primary" disabled={createProduct.isPending}>Create product</button>{createProduct.isError&&<span className="error">Could not create product. Check SKU uniqueness and admin access.</span>}
       </form>}
+      {editing && <form className="panel inline-form" onSubmit={e=>{e.preventDefault();saveProduct.mutate(new FormData(e.currentTarget))}}><h2>Edit product #{editing.id}</h2><label>Product name<input name="name" defaultValue={editing.name} required maxLength={200}/></label><label>SKU<input name="sku" defaultValue={editing.sku} required maxLength={64}/></label><label>Category<input name="category" defaultValue={editing.category}/></label><label>Description<input name="description" defaultValue={editing.description || ""}/></label><label>Price (THB)<input name="price" type="number" min="0" step="0.01" defaultValue={editing.price} required/></label><label><input type="checkbox" name="is_active" defaultChecked={editing.is_active !== false}/> Active</label><button className="primary" disabled={saveProduct.isPending}>Save changes</button><button type="button" className="secondary" onClick={()=>setEditing(null)}>Discard</button>{saveProduct.isError&&<span className="error">Could not save product. Check SKU uniqueness and admin access.</span>}</form>}
       <section className="panel">
         <div className="panel-head">
           <div>
@@ -416,6 +437,7 @@ function Products() {
             <p>{productPage?.total ?? 0} products in catalog</p>
           </div>
           <input className="table-search" aria-label="Search products" placeholder="Search by name or SKU" value={search} onChange={e=>{setPage(1);setSearch(e.target.value)}}/>
+          <label className="inline-check"><input type="checkbox" checked={includeInactive} onChange={e=>{setPage(1);setIncludeInactive(e.target.checked)}}/> Include inactive</label>
         </div>
         <div className="table-wrap">
           <table>
@@ -427,14 +449,16 @@ function Products() {
                 <th>CATEGORY</th>
                 <th>PRICE (THB)</th>
                 <th>STOCK</th>
+                <th>STATUS</th>
+                <th>ACTIONS</th>
               </tr>
             </thead>
             <tbody>
               {isLoading ? (
                 <tr>
-                  <td colSpan={6}>Loading…</td>
+                  <td colSpan={8}>Loading…</td>
                 </tr>
-              ) : (
+              ) : data.length ? (
                 data.map((p) => (
                   <tr key={p.id}>
                     <td className="id-cell">{p.id}</td>
@@ -445,12 +469,15 @@ function Products() {
                     <td>{p.category}</td>
                     <td className="amount">{formatCurrency(p.price)}</td>
                     <td>{p.stock}</td>
+                    <td><Status value={p.is_active === false ? "INACTIVE" : "ACTIVE"}/></td>
+                    <td><div className="action-row"><button className="secondary" onClick={()=>{setShowForm(false);setEditing(p)}}>Edit</button><button className="secondary" disabled={setProductActive.isPending} onClick={()=>setProductActive.mutate({product:p,active:p.is_active===false})}>{p.is_active===false?"Activate":"Deactivate"}</button></div></td>
                   </tr>
                 ))
-              )}
+              ) : <tr><td colSpan={8} className="empty">No products match this search.</td></tr>}
             </tbody>
           </table>
         </div>
+        {productError&&<p className="error">Could not load products. Including inactive products requires administrator access.</p>}
         <Pagination page={page} limit={10} total={productPage?.total ?? 0} onPageChange={setPage}/>
       </section>
     </>
@@ -527,7 +554,7 @@ function InventoryPage() {
                 <tr>
                   <td colSpan={5}>Loading…</td>
                 </tr>
-              ) : (
+              ) : data.length ? (
                 data.map((p) => (
                   <tr key={p.product_id}>
                     <td className="id-cell">{p.product_id}</td>
@@ -545,7 +572,7 @@ function InventoryPage() {
                     </td>
                   </tr>
                 ))
-              )}
+              ) : <tr><td colSpan={5} className="empty">No inventory records.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -613,19 +640,23 @@ function Payments() {
     queryFn: async () => (await api.get("/payments")).data,
   });
   const submitPayment = useMutation({
-    mutationFn: async (form: FormData) => api.post("/payments", { order_id: Number(form.get("order_id")), success: form.get("success") === "true" }, { headers: { "Idempotency-Key": crypto.randomUUID() } }),
+    mutationFn: async (form: FormData) => api.post("/payments", { order_id: Number(form.get("order_id")), success: form.get("success") === "timeout" ? true : form.get("success") === "true", timeout: form.get("success") === "timeout" }, { headers: { "Idempotency-Key": crypto.randomUUID() } }),
     onSuccess: async () => { setPaymentError(""); setSelectedOrder(""); await queryClient.invalidateQueries({ queryKey: ["payments"] }); await queryClient.invalidateQueries({ queryKey: ["orders"] }); await queryClient.invalidateQueries({ queryKey: ["payable-orders"] }); await queryClient.invalidateQueries({ queryKey: ["dashboard"] }); },
     onError: () => setPaymentError("Payment could not be processed. Check that the order is still payable."),
+  });
+  const reconcile = useMutation({
+    mutationFn: async ({ id, success }: { id: number; success: boolean }) => api.post(`/payments/${id}/reconcile`, { success }),
+    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ["payments"] }); await queryClient.invalidateQueries({ queryKey: ["orders"] }); await queryClient.invalidateQueries({ queryKey: ["payable-orders"] }); await queryClient.invalidateQueries({ queryKey: ["dashboard"] }); },
   });
   return (
     <>
       <Heading title="Payments" subtitle="Review simulated payment attempts." />
-      <form className="panel inline-form payment-form" onSubmit={e=>{e.preventDefault();submitPayment.mutate(new FormData(e.currentTarget));e.currentTarget.reset()}}><label>Order to pay<SearchableSelect name="order_id" value={selectedOrder} onChange={setSelectedOrder} options={payableOrders.map(order=>({value:String(order.id),label:`#${String(order.id).padStart(5,"0")} · ${order.customer_name} · ${formatCurrency(order.total)}`}))} placeholder={ordersLoading?"Loading orders...":payableOrders.length?"Search by ID or customer":"No payable orders"} required disabled={ordersLoading||payableOrders.length===0}/></label><label>Simulation result<select name="success"><option value="true">Success</option><option value="false">Failure</option></select></label><button className="primary" disabled={submitPayment.isPending||payableOrders.length===0}>Process payment</button>{paymentError&&<span className="error">{paymentError}</span>}</form>
+      <form className="panel inline-form payment-form" onSubmit={e=>{e.preventDefault();submitPayment.mutate(new FormData(e.currentTarget));e.currentTarget.reset()}}><label>Order to pay<SearchableSelect name="order_id" value={selectedOrder} onChange={setSelectedOrder} options={payableOrders.map(order=>({value:String(order.id),label:`#${String(order.id).padStart(5,"0")} · ${order.customer_name} · ${formatCurrency(order.total)}`}))} placeholder={ordersLoading?"Loading orders...":payableOrders.length?"Search by ID or customer":"No payable orders"} required disabled={ordersLoading||payableOrders.length===0}/></label><label>Simulation result<select name="success"><option value="true">Success</option><option value="false">Failure</option><option value="timeout">Timeout (reconcile later)</option></select></label><button className="primary" disabled={submitPayment.isPending||payableOrders.length===0}>Process payment</button>{paymentError&&<span className="error">{paymentError}</span>}</form>
       <section className="panel">
         <div className="panel-head">
           <div>
             <h2>Payment history</h2>
-            <p>Successful and failed attempts</p>
+            <p>Successful, failed, and pending attempts</p>
           </div>
         </div>
         <div className="table-wrap">
@@ -637,14 +668,15 @@ function Payments() {
                 <th>STATUS</th>
                 <th>AMOUNT (THB)</th>
                 <th>DATE</th>
+                <th>ACTION</th>
               </tr>
             </thead>
             <tbody>
               {isLoading ? (
                 <tr>
-                  <td colSpan={5}>Loading…</td>
+                  <td colSpan={6}>Loading…</td>
                 </tr>
-              ) : (
+              ) : data.length ? (
                 data.map((p) => (
                   <tr key={p.id}>
                     <td>PAY-{String(p.id).padStart(5, "0")}</td>
@@ -654,12 +686,14 @@ function Payments() {
                     </td>
                     <td className="amount">{formatCurrency(p.amount)}</td>
                     <td>{new Date(p.created_at).toLocaleDateString()}</td>
+                    <td>{p.status === "PENDING" ? <div className="action-row"><button className="secondary" disabled={reconcile.isPending} onClick={()=>reconcile.mutate({id:p.id,success:true})}>Reconcile success</button><button className="secondary" disabled={reconcile.isPending} onClick={()=>reconcile.mutate({id:p.id,success:false})}>Reconcile failure</button></div> : p.gateway_result ? `Gateway: ${p.gateway_result}` : "—"}</td>
                   </tr>
                 ))
-              )}
+              ) : <tr><td colSpan={6} className="empty">No payments yet</td></tr>}
             </tbody>
           </table>
         </div>
+        {reconcile.isError&&<p className="error">Payment reconciliation failed. Refresh and verify its current status.</p>}
       </section>
     </>
   );
@@ -684,7 +718,7 @@ function UsersPage() {
           <div>
             <h2>Workspace users</h2>
             <p>
-              New registrations after the first admin receive the staff role.
+              Public registrations receive the staff role. Administrators are provisioned by an operator.
             </p>
           </div>
         </div>

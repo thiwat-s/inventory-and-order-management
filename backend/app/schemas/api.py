@@ -25,6 +25,7 @@ class ProductIn(BaseModel):
     category: str = "General"
     price: Decimal = Field(ge=0, max_digits=12, decimal_places=2, description="Unit price in Thai baht (THB)")
     initial_stock: int = Field(default=0, ge=0)
+    is_active: bool | None = None
 
 
 class ProductOut(BaseModel):
@@ -54,5 +55,10 @@ class StockIn(BaseModel):
 
 
 class PaymentIn(BaseModel):
-    order_id: int
+    order_id: int = Field(gt=0)
     success: bool = True
+    timeout: bool = False
+
+
+class PaymentReconcileIn(BaseModel):
+    success: bool
